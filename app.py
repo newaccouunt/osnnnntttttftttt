@@ -1,18 +1,5 @@
 """
 app.py — ALL-IN-ONE API for Render.com
-Sources merged:
-  - apex_mobile.py  (Apex vehicle→mobile)
-  - apex_rc.py      (Apex RC lookup)
-  - main.py         (VahanDetails proxy)
-  - vehicle_api_server.py (Vehicle Info + Vahan mobile + veh2num)
-  - api.py          (Vehicle OSINT / vinfo - Flask)
-  - ftosint_common.py
-  - nic_gateway.py  (NAPIX NIC)
-  - epic_api.py + epic_direct.py (Voter EPIC)
-  - smc_api.py
-
-All 127.0.0.1 / port references removed.
-Every service is now an in-process function or mounted sub-app.
 Deploy:  uvicorn app:app --host 0.0.0.0 --port $PORT
 """
 
@@ -21,16 +8,14 @@ import re
 import json
 import time
 import base64
-import asyncio
 import logging
 import threading
-import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 import requests
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
 
 # --- Optional deps (guarded) ---
 try:
@@ -71,22 +56,22 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 # ============================================================================
 # SHARED CONSTANTS
 # ============================================================================
-SMC_URL         = "https://www.smcinsurance.com/central/centralcall/CallReqWithHeader"
-APEX_BASE       = "https://apex.renewbuyinsurance.com"
-APEX_MOBILE_NO  = "9361046680"
+SMC_URL          = "https://www.smcinsurance.com/central/centralcall/CallReqWithHeader"
+APEX_BASE        = "https://apex.renewbuyinsurance.com"
+APEX_MOBILE_NO   = "9361046680"
 VAHANDETAILS_URL = os.environ.get("VAHANDETAILS_URL", "https://restapi.vahandetails.com/api/vehicles/search")
-FTOSINT_KEY     = os.environ.get("FTOSINT_KEY", "demo41d9")
-FTOSINT_FULL    = "https://ftosint.world/api/vehicle"
-FTOSINT_V3      = "https://ftosint.world/api/veh3"
+FTOSINT_KEY      = os.environ.get("FTOSINT_KEY", "demo41d9")
+FTOSINT_FULL     = "https://ftosint.world/api/vehicle"
+FTOSINT_V3       = "https://ftosint.world/api/veh3"
 
-NAPIX_BASE      = "https://delhigw.napix.gov.in/nic/parivahan"
-NAPIX_WRAP      = NAPIX_BASE + "/mparivahan/wrapperapi"
-NAPIX_VC        = NAPIX_WRAP + "/vahan/vahancapi"
-NAPIX_CLIENT_ID = "b91c303443f61b37106750823881cd2f"
-NAPIX_SECRET    = "de83eeeb148878ae375f28756492e8a0"
+NAPIX_BASE       = "https://delhigw.napix.gov.in/nic/parivahan"
+NAPIX_WRAP       = NAPIX_BASE + "/mparivahan/wrapperapi"
+NAPIX_VC         = NAPIX_WRAP + "/vahan/vahancapi"
+NAPIX_CLIENT_ID  = "b91c303443f61b37106750823881cd2f"
+NAPIX_SECRET     = "de83eeeb148878ae375f28756492e8a0"
 
-ECI_BASE        = "https://gateway-voters.eci.gov.in/api/v1"
-ECI_CAPTCHA_KEY = base64.b64decode("e855n97lc4tcPkj7WWsi38yNWpalLBLZzQdkqHWYbZ0=")
+ECI_BASE         = "https://gateway-voters.eci.gov.in/api/v1"
+ECI_CAPTCHA_KEY  = base64.b64decode("e855n97lc4tcPkj7WWsi38yNWpalLBLZzQdkqHWYbZ0=")
 ECI_RSA_SPKI_B64 = (
     "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArb7++BxL/YN8OIln+6FL9Gnw5DNmQ/VFZXss+J+TuQyJc891JbqbijxYQNEin2c2u+CnpXpoGQ/1gUSzDMJeNS3sNSlIUykp2dt7xIm/cmV4sZ/c769vCxVRosMfRaZJnBAah+m1X26lEhnOo0wpAB9Txr8RIyBe6h7PiQWykeJeh6UacOBBX28kgkq7+vJhW8HgB38lt32XRocznRYwS9LqR7ZweFmQhTr1+EGrqiEKCOCxMYgHR2SQckb96hZ9kWzfzeun4bUO5oXKJciLkiS1IgKieADEvYLgu129ZIpn1H+8H+8ikNNVETqEDDMtqcQcQmWppJvcWHaXAs+f8QIDAQAB"
 )
@@ -103,7 +88,7 @@ def norm_vehicle(s: str) -> str:
 VEHICLE_RE = re.compile(r"^[A-Z]{2}\d{1,2}[A-Z]{1,2}\d{4}$")
 
 # ============================================================================
-# 1) SMC LOOKUP (from smc_api.py)
+# 1) SMC
 # ============================================================================
 def smc_lookup(reg_no: str):
     reg = norm_vehicle(reg_no)
@@ -135,7 +120,7 @@ def smc_lookup(reg_no: str):
         return None
 
 # ============================================================================
-# 2) APEX RC LOOKUP (from apex_rc.py)
+# 2) APEX RC (FIXED — using imported ThreadPoolExecutor)
 # ============================================================================
 def _apex_headers(referer="https://apex.renewbuyinsurance.com/motor/?vehicle=fourWheeler"):
     return {
@@ -163,7 +148,8 @@ def apex_rc_lookup(rc: str):
         except Exception as e:
             return 0, {"error": str(e)[:150]}
 
-    with __import__("concurrent.futures").futures.ThreadPoolExecutor(max_workers=2) as pool:
+    # ✅ FIX: direct ThreadPoolExecutor (no __import__ hack)
+    with ThreadPoolExecutor(max_workers=2) as pool:
         f1 = pool.submit(_call, f"{APEX_BASE}/api/v1/vaahan/registration_number/",
                          _apex_headers())
         f2 = pool.submit(_call, f"{APEX_BASE}/cv/api/v1/vaahan/registration_number/",
@@ -195,7 +181,7 @@ def apex_rc_lookup(rc: str):
             "attempts": {k: v[0] for k, v in results.items()}}
 
 # ============================================================================
-# 3) FTOSINT COMMON (from ftosint_common.py)
+# 3) FTOSINT
 # ============================================================================
 def ftosint_lookup(reg: str):
     out = {}
@@ -216,7 +202,7 @@ def ftosint_lookup(reg: str):
     return out
 
 # ============================================================================
-# 4) NAPIX NIC GATEWAY (from nic_gateway.py)
+# 4) NAPIX
 # ============================================================================
 _tok_lock = threading.Lock()
 _tok = {"value": None, "exp": 0}
@@ -279,7 +265,7 @@ def napix_call(url, payload):
     return 599, {"error": str(last)}
 
 # ============================================================================
-# 5) VAHAN MOBILE (from vehicle_api_server.py - trimmed)
+# 5) VAHAN MOBILE
 # ============================================================================
 VAHAN_HP = ("https://vahan.parivahan.gov.in/vahanservice/vahan/ui/"
             "statevalidation/homepage.xhtml?statecd=Mzc2MzM2MzAzNjY0MzIzODM3NjIzNjY0MzY2MjM3NDQ0Yw==")
@@ -288,7 +274,7 @@ VAHAN_LI = "https://vahan.parivahan.gov.in/vahanservice/vahan/ui/usermgmt/login.
 VAHAN_FR = "https://vahan.parivahan.gov.in/vahanservice/vahan/ui/balanceservice/form_reschedule_fitness.xhtml"
 
 _vahan_cache = {}
-_mobile_cache_file = os.path.join(os.path.dirname(__file__), "mobile_cache.json")
+_mobile_cache_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mobile_cache.json")
 try:
     if os.path.exists(_mobile_cache_file):
         with open(_mobile_cache_file) as f:
@@ -433,7 +419,7 @@ def fetch_mobile_from_vahan(reg_no, chassis_last5):
         return None
 
 # ============================================================================
-# 6) VAHANDETAILS PROXY (from main.py)
+# 6) VAHANDETAILS PROXY
 # ============================================================================
 def vahandetails_proxy(vehicle):
     vrn = norm_vehicle(vehicle)
@@ -455,7 +441,7 @@ def vahandetails_proxy(vehicle):
         raise HTTPException(502, str(e))
 
 # ============================================================================
-# 7) VOTER EPIC (from epic_direct.py + epic_api.py)
+# 7) VOTER EPIC
 # ============================================================================
 _voter_cache = {}
 _voter_lock = threading.Lock()
@@ -555,7 +541,7 @@ def voter_search(epic):
     raise HTTPException(502, f"EPIC search failed: {last_err}")
 
 # ============================================================================
-# 8) VEHICLE INFO (from vehicle_api_server.py, no 127.0.0.1)
+# 8) VEHICLE INFO
 # ============================================================================
 def _smc_to_vehicle_format(d):
     return {
@@ -589,13 +575,11 @@ def vehicle_info_full(reg, skip_mobile=False):
     if len(reg) < 4:
         raise HTTPException(400, "Invalid registration number")
 
-    # 1st source: SMC (direct, no port)
     raw = None
     smc = smc_lookup(reg)
     if smc:
         raw = _smc_to_vehicle_format(smc)
 
-    # 2nd source: Apex RC
     if not raw:
         apex = apex_rc_lookup(reg)
         if apex.get("status") == "success":
@@ -632,8 +616,7 @@ def root():
         "service": "All-in-One API",
         "version": "3.0",
         "endpoints": [
-            "/health",
-            "/docs",
+            "/health", "/docs",
             "/vahan?vehicle=KA01AB1234",
             "/smc?reg_no=MH16BZ7090",
             "/apex-rc?rc=DL2CAF4984",
@@ -641,7 +624,7 @@ def root():
             "/vehicle-info?registration_number=KL41V3504",
             "/mobile-only?registration_number=KL41V3504",
             "/veh2num?vehicle=KL41V3504",
-            "/vehicle?reg=MH16BZ7090  (OSINT)",
+            "/vehicle?reg=MH16BZ7090",
             "/vinfo/state?reg=MH16BZ7090",
             "/vinfo/services?reg=MH16BZ7090",
             "/vinfo/hpt?reg=MH16BZ7090",
@@ -671,7 +654,7 @@ def smc_route(reg_no: str = Query(..., min_length=4)):
 def apex_rc_route(rc: str = Query(...)):
     return apex_rc_lookup(rc)
 
-# --- Apex Mobile (vehicle -> mobile) ---
+# --- Apex Mobile ---
 @app.get("/apex-mobile")
 @app.get("/veh2mob")
 def apex_mobile_route(vehicle: str = Query(None),
@@ -683,7 +666,6 @@ def apex_mobile_route(vehicle: str = Query(None),
 
     chassis, engine, src = "", "", "none"
 
-    # 1. policyboss
     try:
         v = requests.get("https://rax-xftosint.vercel.app/api/policyboss",
                          params={"number": reg}, timeout=40)
@@ -695,7 +677,6 @@ def apex_mobile_route(vehicle: str = Query(None),
     except Exception:
         pass
 
-    # 2. SMC
     if not chassis:
         s = smc_lookup(reg)
         if s:
@@ -703,7 +684,6 @@ def apex_mobile_route(vehicle: str = Query(None),
             if len(ch) >= 5:
                 chassis, engine, src = ch, s.get("engine") or "", "smc"
 
-    # 3. Apex RC
     if not chassis:
         a = apex_rc_lookup(reg)
         if a.get("status") == "success":
@@ -761,22 +741,19 @@ def veh2num_route(registration_number: str = Query(None),
         "mobile_number": info.get("mobile_number"),
     }
 
-# --- Vehicle OSINT (from api.py, Flask→FastAPI) ---
+# --- Vehicle OSINT ---
 @app.get("/vehicle")
 @app.get("/vinfo/vehicle")
 def osint_vehicle(reg: str = Query(...)):
     reg = norm_vehicle(reg)
     if len(reg) < 2:
         raise HTTPException(400, "reg required")
-    # 1. apex
     a = apex_rc_lookup(reg)
     if a.get("status") == "success":
         return dict(a.get("data") or {}, apex_source=a.get("matched_source", ""))
-    # 2. smc
     s = smc_lookup(reg)
     if s:
         return dict(s, apex_source="smc")
-    # 3. ftosint fallback
     f = ftosint_lookup(reg)
     if f:
         return dict(f, apex_source="ftosint")
@@ -836,20 +813,22 @@ def osint_states():
             "states": out if isinstance(out, list) else [],
             "result": None if isinstance(out, list) else out}
 
-# --- Voter EPIC ---
+# ============================================================================
+# VOTER EPIC — FIXED (separate path & query routes, no alias conflict)
+# ============================================================================
 @app.get("/voter/search/{epic}")
-@app.get("/voter/search")
-def voter_route(epic: str = Query(None, alias="epic"), **kw):
-    if not epic:
-        # path-based
-        epic = kw.get("epic")
+def voter_search_path(epic: str):
     return voter_search(epic)
 
-# Path-style route (single arg)
+@app.get("/voter/search")
+def voter_search_query(epic: str = Query(..., description="EPIC number")):
+    return voter_search(epic)
+
 @app.get("/epic/{epic}")
 def epic_path(epic: str):
     return voter_search(epic)
 
+# ============================================================================
 if __name__ == "__main__":
     import uvicorn
     port = int(os.environ.get("PORT", 8000))
